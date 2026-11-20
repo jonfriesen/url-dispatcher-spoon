@@ -1,0 +1,546 @@
+--- === URLDispatcher ===
+---
+--- Route URLs to different applications with pattern matching
+---
+--- Modified by Jon Friesen (2025–2026): browser and saved-rule choosers,
+--- queued unmatched links, and literal host and URL scopes.
+--- Changes copyright 2025–2026 Jon Friesen, licensed under Apache-2.0.
+--- Upstream copyright Diego Zamboni and contributors, licensed under MIT.
+---
+--- Dispatches HTTP(S) links according to the configured rules. Unmatched
+--- URLs use the browser chooser when configured, otherwise `default_handler`.
+
+local obj={}
+obj.__index = obj
+
+-- Metadata
+obj.name = "URLDispatcher"
+obj.version = "0.5"
+obj.author = "Diego Zamboni <diego@zzamboni.org>"
+obj.homepage = "https://github.com/Hammerspoon/Spoons"
+obj.license = "Apache-2.0 (modifications); MIT (upstream)"
+
+--- URLDispatcher.default_handler
+--- Variable
+--- Default URL handler (Defaults to `"com.apple.Safari"`)
+---
+--- Notes:
+--- Can be a string containing the Bundle ID of an application, or a function
+--- that takes one argument, and which will be invoked with the URL to open.
+--- Bundle ID's can be found using a command like: `osascript -e 'id of app "Chrome"'`
+obj.default_handler = "com.apple.Safari"
+
+--- URLDispatcher.browser_chooser
+--- Variable
+--- Browser chooser configuration. When set, shows a fuzzy-search picker instead of using default_handler.
+---
+--- Notes:
+--- A list of tables, each with `name` (display name), `bundleId` (application bundle ID),
+--- and optionally `patternFile` (a writable absolute path for saved rules).
+--- When a URL doesn't match any pattern, a chooser UI appears allowing selection.
+--- If dismissed without selection, the URL is not opened.
+--- Hold Shift when selecting a browser with a patternFile to choose a saved-rule scope.
+obj.browser_chooser = nil
+
+--- URLDispatcher.decode_slack_redir_urls
+--- Variable
+--- If true, handle Slack-redir URLs to apply the rule on the destination URL. Defaults to `true`
+obj.decode_slack_redir_urls = true
+
+--- URLDispatcher.url_redir_decoders
+--- Variable
+--- URL redirection decoders. Default value: empty list
+---
+--- Notes:
+--- List containing optional redirection decoders (other than the known Slack
+--- decoder, which is enabled by `URLDispatcher.decode_slack_redir_urls` to
+--- apply to URLs before dispatching them. Each list element must be a list
+--- itself with a maximum of five elements:
+---   * `decoder-name`: (String) a name to identify the decoder;
+---   * `decoder-pattern-or-function`: (String or Function) if a string is
+---     given, it is used as a [Lua pattern](https://www.lua.org/pil/20.2.html)
+---     to match against the URL. If a function is given, it will be called with
+---     arguments `scheme`, `host`, `params`, `fullUrl`, `senderPid` (the same
+---     arguments as passed to
+---     [hs.urlevent.httpCallback](https://www.hammerspoon.org/docs/hs.urlevent.html#httpCallback)),
+---     and must return a string that contains the URL to be opened. The
+---     returned value will be URL-decoded according to the value of `skip-decode-url` (below).
+---   * `pattern-replacement`: (String) a replacement pattern to apply if a
+---     match is found when a decoder pattern (previous argument) is provided.
+---     If a decoder function is given, this argument is ignored.
+---   * `skip-decode-url`: (Boolean, optional) whether to skip URL-decoding of the
+---     resulting string (defaults to `false`, by default URLs are always decoded)
+---   * `source-application`: (String or Table, optional): a pattern or list of
+---     patterns to match against the name of the application from which the URL
+---     was opened. If this parameter is present, the decoder will only be
+---     applied when the application matches. Default is to apply the decoder
+---     regardless of the application.
+--- If given as strings, `decoder-pattern-or-function` and `pattern-replacement`
+--- are passed as arguments to
+--- [string.gsub](https://www.lua.org/manual/5.3/manual.html#pdf-string.gsub)
+--- applied on the original URL.
+obj.url_redir_decoders = { }
+
+--- URLDispatcher.url_patterns
+--- Variable
+--- URL dispatch rules.
+---
+--- Notes:
+---  A table containing a list of dispatch rules. Rules are evaluated in the
+---  order they are declared. Each rule is a table with the following structure:
+---  `{ url-patterns, app-bundle-ID-or-function, function, app-patterns }`
+---  * `url-patterns` can be: (a) a single pattern as a string, (b) a table
+---    containing a list of strings, or (c) a string containing the path of a
+---    file from which the patterns will be read (if the string contains a valid
+---    filename it's used as a file, otherwise as a pattern). In case (c), a
+---    watcher will be set to automatically re-read the contents of the file
+---    when it changes. If a relative path is given (not starting with a "/"),
+---    then it is considered to be relative to the Hammerspoon configuration
+---    directory.
+---    File lines tagged `@host `, `@domain `, or `@url ` are literal scoped rules.
+---  * If `app-bundle-ID-or-function` is specified as a string, it is
+---    interpreted as a macOS application ID, and that application will be used
+---    to open matching URLs. If it is a function pointer, or not given but
+---    "function" is provided, it is expected to be a function that accepts a
+---    single argument, and it will be called with the URL.
+---  * If `app-patterns` is given, it should be a string or a table containing a
+---    pattern/list of patterns, and the rule will only be evaluated if the URL
+---    was opened from an application whose name matches one of those patterns.
+---  * Note that the patterns are [Lua patterns](https://www.lua.org/pil/20.2.html)
+---    and not regular expressions.
+---  * Defaults to an empty table, which has the effect of having all URLs
+---    dispatched to the `default_handler`.
+obj.url_patterns = { }
+
+--- URLDispatcher.logger
+--- Variable
+--- Logger object used within the Spoon. Can be accessed to set the default log
+--- level for the messages coming from the Spoon.
+---
+--- Notes:
+--- Example: `spoon.URLDispatcher.logger.setLogLevel("debug")`
+obj.logger = hs.logger.new('URLDispatcher')
+
+--- URLDispatcher.set_system_handler
+--- Variable
+--- If true, URLDispatcher sets itself as system handler for http requests.
+--- Defaults to `true`
+obj.set_system_handler = true
+
+--- URLDispatcher.pat_files
+--- Variable
+--- Internal variable containing a table where the pattern lists read from files are kept indexed by file name, and automatically updated.
+obj.pat_files = {}
+
+--- URLDispatcher.pat_watchers
+--- Variable
+--- Internal variable containing a table where the watchers for the pattern files are kept indexed by file name.
+obj.pat_watchers = {}
+
+-- Internal state for browser chooser
+obj._chooser = nil
+obj._patternChooser = nil
+obj._pendingUrl = nil
+obj._pendingBrowser = nil
+obj._queuedUrls = {}
+
+-- Local functions to decode URLs
+function hex_to_char(x)
+   return string.char(tonumber(x, 16))
+end
+
+function obj.unescape(url)
+   return url:gsub("%%(%x%x)", hex_to_char)
+end
+
+-- Match a single pattern against an application name.
+function obj.matchapp(app, pat)
+  obj.logger.df("Matching appname '%s' against pattern '%s'", app, pat)
+  return string.find(app, pat)
+end
+
+-- Match a pattern or a list of patterns against an application name.
+-- The pattern can also be nil, in this case it's considered a success.
+function obj.matchapps(app, pat)
+   local ismatch = (pat == nil) or
+      (type(pat) == 'string' and obj.matchapp(app, pat)) or
+      (type(pat) == 'table' and hs.fnutils.some(pat, hs.fnutils.partial(obj.matchapp, app)))
+   if ismatch then
+      obj.logger.df("  App pattern '%s' is nil or matches application name '%s' - evaluating rule.", pat, app)
+   else
+      obj.logger.df("  App pattern '%s' does not match application name '%s' - skipping rule.", pat, app)
+   end
+   return ismatch
+end
+
+local function scopedRule(line)
+   local scope, value = line:match("^@(%a+) (.+)$")
+   if scope == "host" or scope == "domain" then
+      return { scope = scope, value = value:lower() }
+   elseif scope == "url" then
+      return { scope = scope, value = value }
+   end
+   return line
+end
+
+local function httpHost(url)
+   local parts = hs.http.urlParts(url)
+   if type(parts) ~= "table" or type(parts.scheme) ~= "string" then return nil end
+   local scheme = parts.scheme:lower()
+   if (scheme == "http" or scheme == "https") and type(parts.host) == "string" and parts.host ~= "" then
+      return parts.host:lower()
+   end
+end
+
+function obj:read_and_store(patfile)
+   self.logger.df("Reading patterns from file '%s'", patfile)
+   local pats = {}
+   for line in io.lines(patfile) do
+      -- Skip empty lines and lines starting with "#" (comments)
+      if (line ~= '') and not (string.find(line, '^%s*#')) then
+         table.insert(pats, scopedRule(line))
+      end
+   end
+   self.pat_files[patfile] = pats
+end
+
+function obj:patfileWatcher(patfile, paths, flags)
+   -- Only trigger re-reading the file when the 'itemModified' flag is present,
+   -- otherwise the file gets read multiple times due to file manipulations done
+   -- by editors
+   if hs.fnutils.some(flags, function(f) return f['itemModified'] end) then
+      self:read_and_store(patfile)
+   end
+end
+
+function obj:setupPatfile(patfile)
+   -- If the file exists, read it and setup a watcher to update it.
+   if hs.fs.attributes(patfile) then
+      self.logger.df("File '%s' has not been loaded, reading it now.", patfile)
+      -- Read the file and set up the watcher to auto-update it.
+      self:read_and_store(patfile)
+      if not self.pat_watchers[patfile] then
+         self.logger.df("Creating watcher for file '%s'", patfile)
+         self.pat_watchers[patfile] = hs.pathwatcher.new(patfile, hs.fnutils.partial(self.patfileWatcher, self, patfile)):start()
+      end
+      return self.pat_files[patfile]
+   else
+      return nil
+   end
+end
+
+function obj:parseUrlPatterns(url)
+   local patterns = {}
+   local host = httpHost(url)
+   if host then
+      table.insert(patterns, {text = "Exact Host", subText = host, pattern = "@host " .. host})
+      table.insert(patterns, {text = "Host and Subdomains", subText = host, pattern = "@domain " .. host})
+   end
+   table.insert(patterns, {text = "Full URL", subText = url, pattern = "@url " .. url})
+   return patterns
+end
+
+local function writePattern(file, pattern)
+   local size, err = file:seek("end")
+   if not size then return nil, err end
+   local separator = ""
+   if size > 0 then
+      local offset, seekErr = file:seek("set", size - 1)
+      if not offset then return nil, seekErr end
+      local last, readErr = file:read(1)
+      if not last then return nil, readErr or "could not read last byte" end
+      if last ~= "\n" then separator = "\n" end
+      local endOffset, endErr = file:seek("end")
+      if not endOffset then return nil, endErr end
+   end
+   return file:write(separator .. pattern .. "\n")
+end
+
+function obj:appendPatternToFile(patternFile, pattern)
+   if pattern:find("[\r\n]") then
+      self.logger.ef("Cannot save a URL rule containing a line break")
+      return false
+   end
+   local expandedPath = patternFile:gsub("^~/", function()
+      return (os.getenv("HOME") or "~") .. "/"
+   end)
+   local file, err = io.open(expandedPath, "a+")
+   if not file then
+      self.logger.ef("Could not open rule file '%s': %s", expandedPath, err)
+      return false
+   end
+   local written, writeErr = writePattern(file, pattern)
+   local closed, closeErr = file:close()
+   if not written or not closed then
+      self.logger.ef("Could not save to rule file '%s': %s", expandedPath, writeErr or closeErr)
+      return false
+   end
+   self.pat_files[expandedPath] = nil
+   return true
+end
+
+local function finishChoice(self)
+   self._pendingBrowser = nil
+   self._pendingUrl = nil
+   local nextUrl = table.remove(self._queuedUrls, 1)
+   if nextUrl then self:showBrowserChooser(nextUrl) end
+end
+
+function obj:setupPatternChooser()
+   if self._patternChooser then return end
+
+   self._patternChooser = hs.chooser.new(function(choice)
+      local url = self._pendingUrl
+      local browser = self._pendingBrowser
+      if not browser then return end
+
+      if choice then
+         if not self:appendPatternToFile(browser.patternFile, choice.pattern) then
+            hs.alert.show("URLDispatcher: Could not save rule.")
+         end
+         hs.application.launchOrFocusByBundleID(browser.bundleId)
+         hs.urlevent.openURLWithBundle(url, browser.bundleId)
+      end
+      finishChoice(self)
+   end)
+
+   self._patternChooser:searchSubText(true)
+   self._patternChooser:placeholderText("Select pattern to save...")
+end
+
+function obj:showPatternChooser(url)
+   self:setupPatternChooser()
+
+   local patterns = self:parseUrlPatterns(url)
+
+   -- Add icons
+   for i, p in ipairs(patterns) do
+      p.image = hs.image.imageFromName("NSBookmarksTemplate")
+   end
+
+   self._patternChooser:rows(#patterns + 1)
+   self._patternChooser:choices(patterns)
+   self._patternChooser:show()
+end
+
+function obj:setupChooser()
+   if self._chooser then return end
+
+   self._chooser = hs.chooser.new(function(choice)
+      local url = self._pendingUrl
+      if not url or self._pendingBrowser then return end
+
+      if choice == nil then
+         self.logger.df("Browser chooser dismissed, URL not opened")
+      elseif choice.action == "copy" then
+         self.logger.df("Copying URL '%s' to clipboard", url)
+         hs.pasteboard.setContents(url)
+      elseif choice.patternFile and hs.eventtap.checkKeyboardModifiers().shift then
+         self._pendingBrowser = choice
+         -- Keep this URL active while waiting for the browser chooser to close.
+         hs.timer.doAfter(0.1, function()
+            self:showPatternChooser(url)
+         end)
+         return
+      elseif choice.bundleId then
+         self.logger.df("Opening URL '%s' with '%s'", url, choice.bundleId)
+         hs.application.launchOrFocusByBundleID(choice.bundleId)
+         hs.urlevent.openURLWithBundle(url, choice.bundleId)
+      end
+      finishChoice(self)
+   end)
+
+   self._chooser:rows(#self.browser_chooser + 2)
+   self._chooser:searchSubText(true)
+   self._chooser:placeholderText("Select browser...")
+end
+
+function obj:showBrowserChooser(url)
+   if self._pendingUrl then
+      table.insert(self._queuedUrls, url)
+      return
+   end
+   self:setupChooser()
+   self._pendingUrl = url
+
+   -- Build choices from browser_chooser config
+   local choices = {}
+   for i, browser in ipairs(self.browser_chooser) do
+      table.insert(choices, {
+         text = browser.name,
+         subText = browser.patternFile and "⇧ to save pattern" or browser.bundleId,
+         image = hs.image.imageFromAppBundle(browser.bundleId),
+         bundleId = browser.bundleId,
+         patternFile = browser.patternFile,
+      })
+   end
+
+   -- Add copy to clipboard option
+   table.insert(choices, {
+      text = "Copy to clipboard",
+      subText = "Copy URL to clipboard",
+      image = hs.image.imageFromName("NSActionTemplate"),
+      action = "copy",
+   })
+
+   self._chooser:choices(choices)
+   self._chooser:show()
+end
+
+--- URLDispatcher:dispatchURL(scheme, host, params, fullUrl, senderPid)
+--- Method
+--- Dispatch a URL to an application according to the defined `url_patterns`.
+---
+--- Parameters:
+---  * scheme - A string containing the URL scheme (i.e. "http")
+---  * host - A string containing the host requested (e.g. "www.hammerspoon.org")
+---  * params - A table containing the key/value pairs of all the URL parameters
+---  * fullURL - A string containing the full, original URL. This is the only parameter used in this implementation.
+---  * senderPID - An integer containing the PID of the application that opened the URL, if available (otherwise -1)
+---
+--- Notes:
+---  * The parameters (follow to the [httpCallback](http://www.hammerspoon.org/docs/hs.urlevent.html#httpCallback) specification)
+function obj:dispatchURL(scheme, host, params, fullUrl, senderPid)
+   local url = fullUrl
+   local currentApp = ""
+   if senderPid ~= -1 then
+      currentApp = hs.application.applicationForPID(senderPid):name()
+   end
+   self.logger.df("Dispatching URL '%s' from application '%s'", url, currentApp)
+   if self.decode_slack_redir_urls then
+      local newUrl = string.match(url, 'https://slack.redir.net/.*url=(.*)')
+      if newUrl then
+         url = obj.unescape(newUrl)
+         self.logger.df("  Decoded Slack redirect. New URL: '%s'", url)
+      end
+   end
+   for i,dec in ipairs(self.url_redir_decoders) do
+      self.logger.df("  Testing decoder '%s'", dec[1])
+      local processed = false
+      if self.matchapps(currentApp, dec[5]) then
+         if type(dec[2]) == "string" then
+            if string.find(url, dec[2]) then
+               self.logger.df("    Applying pattern-based decoder '%s' to URL '%s'", dec[1], url)
+               url = string.gsub(url, dec[2], dec[3])
+               self.logger.df("    Decoded URL: '%s'", url)
+               processed = true
+            end
+         elseif type(dec[2]) == "function" then
+            self.logger.df("    Applying function-based decoder '%s' to URL '%s'", dec[1], url)
+            url = dec[2](scheme, host, params, fullUrl, senderPid)
+            self.logger.df("    Decoded URL: '%s'", url)
+            processed = true
+         else
+            self.logger.ef("    Decoder '%s' has an unknown second value of type '%s'", dec[1], dec[2])
+         end
+         if processed and (not dec[4]) then
+            self.logger.df("    Unescaping decoded URL '%s'", url)
+            url = obj.unescape(url)
+            self.logger.df("    Unescaped URL: '%s'", url)
+         end
+
+      end
+   end
+   self.logger.df("Final URL to open: '%s'", url)
+   local parsedHost
+   for i,pair in ipairs(self.url_patterns) do
+      self.logger.df("Evaluating rule %s", hs.inspect(pair))
+
+      local pats = pair[1]
+      local app = pair[2]
+      local func = pair[3]
+      local app_pats = pair[4]
+
+      -- If app_pats is given, then first of all check whether the source app
+      -- matches, otherwise we skip the whole thing
+      if self.matchapps(currentApp, app_pats) then
+         -- First determine how to interpret the url-patterns
+         if type(pats) == "string" then
+            -- A string can be a single pattern, or a filename to load
+            if self.pat_files[pats] then
+               -- If it's already a known pattern file, use its content
+               self.logger.df("    File '%s' is already read, using its contents.", pats)
+               pats = self.pat_files[pats]
+            else
+               -- Else, try to load it as a file
+               local patsfile = self:setupPatfile(pats)
+               -- If this fails, we use it as a single pattern
+               if patsfile then
+                  pats = patsfile
+               else
+                  self.logger.df("  Single pattern given, converting to list for processing.")
+                  pats = { pats }
+               end
+            end
+         end
+
+         for i,p in ipairs(pats) do
+            local matches
+            if type(p) == "string" then
+               self.logger.df("  Testing URL with pattern '%s'", p)
+               matches = string.match(url, p)
+            elseif p.scope == "url" then
+               matches = url == p.value
+            else
+               if parsedHost == nil then parsedHost = httpHost(url) or false end
+               matches = parsedHost and (parsedHost == p.value or
+                  (p.scope == "domain" and parsedHost:sub(-(#p.value + 1)) == "." .. p.value))
+            end
+            if matches then
+               local id = nil
+               if type(app) == "string" then
+                  id = app
+               elseif type(app) == "function" then
+                  func = app
+               end
+               if id ~= nil then
+                  self.logger.df("    Match found, opening with '%s'", id)
+                  hs.application.launchOrFocusByBundleID(id)
+                  hs.urlevent.openURLWithBundle(url, id)
+                  return
+               end
+               if func ~= nil then
+                  self.logger.df("    Match found, calling func '%s'", func)
+                  func(url)
+                  return
+               end
+            end
+         end
+      end
+   end
+   -- Fall through: check for browser chooser or default handler
+   if self.browser_chooser and #self.browser_chooser > 0 then
+      self.logger.df("No match found, showing browser chooser")
+      self:showBrowserChooser(url)
+   elseif type(self.default_handler) == "string" then
+      self.logger.df("No match found, opening with default handler '%s'", self.default_handler)
+      hs.application.launchOrFocusByBundleID(self.default_handler)
+      hs.urlevent.openURLWithBundle(url, self.default_handler)
+   elseif type(self.default_handler) == "function" then
+      self.logger.df("No match found, opening with default handler func '%s'", self.default_handler)
+      self.default_handler(url)
+   else
+      self.logger.ef("Unknown type '%s' for default_handler '%s', must be a string or a function.",
+                     type(self.default_handler), self.default_handler)
+   end
+end
+
+--- URLDispatcher:start()
+--- Method
+--- Start dispatching URLs according to the rules
+---
+--- Parameters:
+---  * None
+function obj:start()
+   if hs.urlevent.httpCallback then
+      self.logger.w("An hs.urlevent.httpCallback was already set. I'm overriding it with my own but you should check if this breaks any other functionality")
+   end
+   hs.urlevent.httpCallback = function(...) self:dispatchURL(...) end
+   if self.set_system_handler then
+      hs.urlevent.setDefaultHandler('http')
+   end
+   --   hs.urlevent.setRestoreHandler('http', self.default_handler)
+   return self
+end
+
+return obj
