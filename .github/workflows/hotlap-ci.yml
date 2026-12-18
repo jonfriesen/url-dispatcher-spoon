@@ -1,0 +1,31 @@
+name: Hotlap CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  schedule:
+    - cron: '3,18,33,48 * * * *'
+  repository_dispatch:
+    types: [hotlap-test]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  routing:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: hotlap-2vcpu-ubuntu-2604-slim
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install Lua 5.4
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y lua5.4
+      - name: Run routing tests
+        run: lua5.4 tests/routing.lua
