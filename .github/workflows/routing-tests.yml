@@ -1,4 +1,5 @@
-name: Hotlap CI
+name: Lua Routing Tests
+run-name: "url-dispatcher-spoon · Lua Routing Tests · #${{ github.run_number }}"
 
 on:
   pull_request:
